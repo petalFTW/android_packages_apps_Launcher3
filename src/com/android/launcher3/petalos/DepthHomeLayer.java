@@ -24,6 +24,10 @@ import android.text.format.DateFormat;
 import android.util.Log;
 import android.view.View;
 
+import com.android.launcher3.Launcher;
+import com.android.launcher3.LauncherState;
+import com.android.launcher3.statemanager.StateManager.StateListener;
+
 import org.petalos.config.DepthClockRenderer;
 import org.petalos.config.PetalConfig;
 
@@ -31,14 +35,29 @@ import java.util.Calendar;
 import java.util.Locale;
 import java.util.TimeZone;
 
-/**
- * Depth Studio on Home: the depth clock and the subject cutout drawn behind the workspace, so
- * the order is wallpaper, clock, subject, icons. Layout matches the lock screen clock exactly,
- * which is what lets the unlock fade hand the clock over without it moving.
- */
+// home keeps the clock behind the subject and workspace
 public final class DepthHomeLayer extends View {
     private static final String TAG = "DepthHomeLayer";
     private static final String DATE_FORMAT = "EEE d MMMM";
+    private static final String ACTION_CLOCK_VISIBLE = "org.petalos.action.DEPTH_HOME_CLOCK_VISIBLE";
+    private static final String ACTION_QUERY_CLOCK = "org.petalos.action.QUERY_DEPTH_HOME_CLOCK";
+    private boolean mHomeState;
+    private boolean mReportedAvailable;
+    private boolean mReportedHome;
+    private final StateListener<LauncherState> mStateListener = new StateListener<>() {
+        @Override
+        public void onStateTransitionStart(LauncherState state) {
+            // report the destination before its first frame
+            mHomeState = state == LauncherState.NORMAL;
+            reportClockVisibility(false);
+        }
+
+        @Override
+        public void onStateTransitionComplete(LauncherState state) {
+            mHomeState = state == LauncherState.NORMAL;
+            reportClockVisibility(false);
+        }
+    };
     // Home keeps its own photo, cutout and clock (Depth Studio's Home screen section).
     private static final String[] KEYS = {
             PetalConfig.KEY_DEPTH_GENERATION, PetalConfig.KEY_DEPTH_CUTOUT_URI,
@@ -75,6 +94,10 @@ public final class DepthHomeLayer extends View {
     private final BroadcastReceiver mHandoffReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (ACTION_QUERY_CLOCK.equals(intent.getAction())) {
+                reportClockVisibility(true);
+                return;
+            }
             if (mEnabled && PetalConfig.areDepthClocksAligned(context)) startRise();
         }
     };
@@ -147,6 +170,9 @@ public final class DepthHomeLayer extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        Launcher launcher = Launcher.getLauncher(getContext());
+        mHomeState = launcher.getStateManager().getState() == LauncherState.NORMAL;
+        launcher.getStateManager().addStateListener(mStateListener);
         for (String key : KEYS) {
             getContext().getContentResolver().registerContentObserver(Settings.System.getUriFor(
                     PetalConfig.depthKey(key, true)), false, mSettingsObserver);
@@ -163,14 +189,17 @@ public final class DepthHomeLayer extends View {
         filter.addAction(Intent.ACTION_WALLPAPER_CHANGED);
         getContext().registerReceiver(mTimeReceiver, filter, Context.RECEIVER_EXPORTED);
         // only sysui (status bar perm) gets to kick this
-        getContext().registerReceiver(mHandoffReceiver,
-                new IntentFilter(PetalConfig.ACTION_DEPTH_CLOCK_HANDOFF),
+        IntentFilter handoff = new IntentFilter(PetalConfig.ACTION_DEPTH_CLOCK_HANDOFF);
+        handoff.addAction(ACTION_QUERY_CLOCK);
+        getContext().registerReceiver(mHandoffReceiver, handoff,
                 android.Manifest.permission.STATUS_BAR_SERVICE, null, Context.RECEIVER_EXPORTED);
         refresh();
+        reportClockVisibility(true);
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        Launcher.getLauncher(getContext()).getStateManager().removeStateListener(mStateListener);
         getContext().getContentResolver().unregisterContentObserver(mSettingsObserver);
         getContext().unregisterReceiver(mTimeReceiver);
         getContext().unregisterReceiver(mHandoffReceiver);
@@ -180,6 +209,22 @@ public final class DepthHomeLayer extends View {
         mRiseAlpha = 1f;
         mLoadRequest++;
         super.onDetachedFromWindow();
+    }
+
+    private void reportClockVisibility(boolean force) {
+        boolean available = mEnabled && mSubject != null;
+        if (force || available != mReportedAvailable
+                || mHomeState != mReportedHome) sendClockVisibility(available);
+    }
+
+    private void sendClockVisibility(boolean available) {
+        mReportedAvailable = available;
+        mReportedHome = mHomeState;
+        getContext().sendBroadcast(new Intent(ACTION_CLOCK_VISIBLE)
+                .setPackage("com.android.systemui")
+                .putExtra("available", available).putExtra("home", mHomeState)
+                .putExtra("visible", available && mHomeState),
+                android.Manifest.permission.STATUS_BAR_SERVICE);
     }
 
     private void refresh() {
@@ -200,6 +245,7 @@ public final class DepthHomeLayer extends View {
             mSubject = null;
             mLoadedGeneration = Integer.MIN_VALUE;
             setVisibility(GONE);
+            reportClockVisibility(false);
             return;
         }
         int generation = PetalConfig.getDepthGeneration(context, true);
@@ -237,6 +283,7 @@ public final class DepthHomeLayer extends View {
                 mSubject = result;
                 mLoadedGeneration = generation;
                 setVisibility(result != null ? VISIBLE : GONE);
+                reportClockVisibility(false);
                 invalidate();
             });
         });
